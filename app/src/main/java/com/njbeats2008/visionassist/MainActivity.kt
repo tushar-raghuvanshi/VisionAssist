@@ -24,6 +24,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -48,6 +49,7 @@ class MainActivity : ComponentActivity() {
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private var hasCameraPermission = false
     private var awaitingFollowUpVoice = false
+    private var isCaptureInFlight = false
     private var imageCapture: ImageCapture? = null
 
     private val permissionLauncher = registerForActivityResult(
@@ -103,6 +105,7 @@ class MainActivity : ComponentActivity() {
                         onCaptureAndAsk = { triggerCaptureAndVoiceQuestion() },
                         onFollowUp = { triggerFollowUpVoice() },
                         onToggleFastLoop = { viewModel.toggleFastLoop() },
+                        onCycleThinkMode = { viewModel.cycleThinkMode() },
                     )
                 }
             }
@@ -130,7 +133,7 @@ class MainActivity : ComponentActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    /** Dual headless stream: 720p ImageAnalysis (3A lock + Loop A) + flash-free full-ISP ImageCapture. */
+    /** Dual headless stream: 720p ImageAnalysis (3A lock + Loop A) + flash-free 5MP ImageCapture. */
     private fun bindDualCameraStreams() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener(
@@ -160,7 +163,7 @@ class MainActivity : ComponentActivity() {
                     val captureResolution = ResolutionSelector.Builder()
                         .setResolutionStrategy(
                             ResolutionStrategy(
-                                Size(1920, 1440),
+                                Size(2560, 1920),
                                 ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
                             )
                         )
@@ -191,24 +194,30 @@ class MainActivity : ComponentActivity() {
 
     private fun triggerCaptureAndVoiceQuestion() {
         val capture = imageCapture ?: return
-        if (!hasCameraPermission || !viewModel.isModelReady || viewModel.isThinking) return
+        if (!hasCameraPermission || !viewModel.isModelReady || viewModel.isThinking || isCaptureInFlight) return
 
+        isCaptureInFlight = true
         window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         awaitingFollowUpVoice = false
         viewModel.setVoiceListening(true)
 
-        // Wait 140ms so button-press hand vibration settles before snapping the sharp photo
         window.decorView.postDelayed(
             {
+                if (isFinishing || isDestroyed) {
+                    isCaptureInFlight = false
+                    return@postDelayed
+                }
                 capture.takePicture(
                     ContextCompat.getMainExecutor(this),
                     object : ImageCapture.OnImageCapturedCallback() {
                         override fun onCaptureSuccess(image: ImageProxy) {
+                            isCaptureInFlight = false
                             viewModel.prepareHighResCapture(image)
                             launchSpeechPrompt("Ask about what is in front of you")
                         }
 
                         override fun onError(exception: ImageCaptureException) {
+                            isCaptureInFlight = false
                             Log.e("VisionAssist", "High-res capture failed, falling back to stream", exception)
                             viewModel.prepareFromLatestStreamFallback()
                             launchSpeechPrompt("Ask about what is in front of you")
@@ -221,7 +230,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun triggerFollowUpVoice() {
-        if (!viewModel.hasActivePhoto || viewModel.isThinking) return
+        if (!viewModel.hasActivePhoto || viewModel.isThinking || isCaptureInFlight) return
 
         window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         awaitingFollowUpVoice = true
@@ -253,6 +262,7 @@ fun HardwareFirstScreen(
     onCaptureAndAsk: () -> Unit,
     onFollowUp: () -> Unit,
     onToggleFastLoop: () -> Unit,
+    onCycleThinkMode: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -288,14 +298,31 @@ fun HardwareFirstScreen(
                 .padding(horizontal = 8.dp),
         )
 
-        OutlinedButton(
-            onClick = onToggleFastLoop,
+        Row(
             modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "${viewModel.fastLoopText}  •  Tap to ${if (viewModel.isFastLoopEnabled) "Pause" else "Resume"}",
-                textAlign = TextAlign.Center,
-            )
+            OutlinedButton(
+                onClick = onToggleFastLoop,
+                modifier = Modifier.weight(1.4f),
+            ) {
+                Text(
+                    text = viewModel.fastLoopText,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                )
+            }
+
+            OutlinedButton(
+                onClick = onCycleThinkMode,
+                modifier = Modifier.weight(0.8f),
+            ) {
+                Text(
+                    text = "Think: ${viewModel.thinkMode.name}",
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                )
+            }
         }
 
         Button(
