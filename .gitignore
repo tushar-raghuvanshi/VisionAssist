@@ -13,3 +13,9 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+*.litertlm
+*.tflite
+*.gguf
+*.onnx
+*.apk
