@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -103,6 +104,10 @@ class MainActivity : ComponentActivity() {
                         onCaptureAndAsk = { triggerCaptureAndVoiceQuestion() },
                         onFollowUp = { triggerFollowUpVoice() },
                         onToggleFastLoop = { viewModel.toggleFastLoop() },
+                        onSwitchMode = {
+                            window.decorView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            viewModel.switchMode()
+                        },
                     )
                 }
             }
@@ -253,6 +258,7 @@ fun HardwareFirstScreen(
     onCaptureAndAsk: () -> Unit,
     onFollowUp: () -> Unit,
     onToggleFastLoop: () -> Unit,
+    onSwitchMode: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -260,6 +266,23 @@ fun HardwareFirstScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        FilledTonalButton(
+            onClick = onSwitchMode,
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            val modeLabel = if (viewModel.activeMode == AppMode.NAVIGATION) {
+                "MODE: NAVIGATION  •  Tap for Reading"
+            } else {
+                "MODE: READING  •  Tap for Navigation"
+            }
+            Text(
+                text = modeLabel,
+                style = MaterialTheme.typography.titleMedium,
+                textAlign = TextAlign.Center,
+            )
+        }
+
         Button(
             onClick = onCaptureAndAsk,
             enabled = viewModel.isModelReady && !viewModel.isThinking,

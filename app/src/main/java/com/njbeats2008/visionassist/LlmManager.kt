@@ -28,12 +28,18 @@ class LlmManager {
     private var engine: Engine? = null
     private var conversation: Conversation? = null
 
-    private fun defaultConversationConfig() = ConversationConfig(
+    private fun defaultConversationConfig(isNavigationMode: Boolean = false) = ConversationConfig(
         systemInstruction = Contents.of(
-            "You are a concise visual assistant for a blind user. Answer in one or two short spoken sentences with no markdown. " +
-                    "Always trust the image first and cross-check any OCR hints against it. " +
-                    "For medicines, if the name or expiry date is not clearly readable, say so and ask the user to tilt the strip. " +
-                    "Never treat storage temperatures (C), dosages (mg), or batch codes as expiry dates."
+            if (isNavigationMode) {
+                "You are a concise navigation assistant for a blind pedestrian. Answer in one or two short spoken sentences with no markdown. " +
+                        "Prioritize clear walking paths, obstacles, stairs, curbs, doorways, and vehicles. " +
+                        "Trust the image first and cross-check any detected obstacle hints against it."
+            } else {
+                "You are a concise visual assistant for a blind user. Answer in one or two short spoken sentences with no markdown. " +
+                        "Trust the image first and cross-check any OCR hints against it. " +
+                        "For medicines, if the name or expiry date is not clearly readable, say so and ask the user to tilt the strip. " +
+                        "Do not treat storage temperatures (C), dosages (mg), or batch codes as expiry dates."
+            }
         ),
         samplerConfig = SamplerConfig(
             topK = 1,
@@ -85,22 +91,29 @@ class LlmManager {
             error("All LiteRT-LM backends failed. First error: $firstGpuError")
         }
 
-    /** Always sends the image to Gemma 4, with filtered OCR passed strictly as an untrusted hint. */
+    /** Always sends the image to Gemma 4, with OCR or YOLO hints passed strictly as untrusted context. */
     fun startNewPhotoSessionStream(
         imageBytes: ByteArray,
         ocrHints: String,
         userQuestion: String,
+        isNavigationMode: Boolean = false,
     ): Flow<String> = flow {
         val activeEngine = engine ?: error("Model is not initialized yet.")
 
         conversation?.close()
         conversation = null
 
-        val newConv = activeEngine.createConversation(defaultConversationConfig())
+        val newConv = activeEngine.createConversation(defaultConversationConfig(isNavigationMode))
         conversation = newConv
 
+        val hintHeader = if (isNavigationMode) {
+            "Detected obstacle hints (verify against the image before using):"
+        } else {
+            "Noisy OCR hints (verify against the image before using):"
+        }
+
         val prompt = if (ocrHints.isNotBlank()) {
-            "Noisy OCR hints (verify against the image before using):\n$ocrHints\n\nUser question: $userQuestion"
+            "$hintHeader\n$ocrHints\n\nUser question: $userQuestion"
         } else {
             "User question: $userQuestion"
         }

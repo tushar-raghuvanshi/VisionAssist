@@ -13,6 +13,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.njbeats2008.visionassist.modes.navigation.HazardDetection
+import com.njbeats2008.visionassist.modes.navigation.HazardTracker
+import com.njbeats2008.visionassist.modes.navigation.YoloDetector
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
@@ -22,6 +25,11 @@ import kotlin.math.min
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+
+enum class AppMode {
+    NAVIGATION,
+    READING,
+}
 
 private class PreparedCapture(
     val fullImageBytes: ByteArray,
@@ -35,32 +43,42 @@ private class PreparedCapture(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val llmManager = LlmManager()
     private val ocrEngine = PpOcrEngine()
+    private val yoloDetector = YoloDetector()
+    private val hazardTracker = HazardTracker()
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
     @Volatile private var pendingCapture: CompletableDeferred<PreparedCapture>? = null
+    @Volatile private var latestHazards: List<HazardDetection> = emptyList()
 
-    // Keep one warm fallback frame from ImageAnalysis in case ImageCapture ever misfires
+    // Keep one warm fallback frame from ImageAnalysis in case ImageCapture misfires
     private val latestFrameLock = Any()
     private var latestStreamBitmap: Bitmap? = null
     private var lastStreamCopyMs = 0L
 
     // Fast-loop (Loop A) throttling & gating
     @Volatile private var isListeningForVoice = false
-    private val isFastOcrBusy = AtomicBoolean(false)
+    private val isFastLoopBusy = AtomicBoolean(false)
     @Volatile private var lastFastOcrMs = 0L
+    @Volatile private var lastNavMs = 0L
     private val recentSpokenSigns = LinkedHashMap<String, Long>()
 
+    var activeMode by mutableStateOf(AppMode.NAVIGATION)
+        private set
     var statusText by mutableStateOf("Starting up...")
         private set
-    var fastLoopText by mutableStateOf("Fast OCR: Idle")
+    var fastLoopText by mutableStateOf("Nav: Idle")
         private set
     var isFastLoopEnabled by mutableStateOf(true)
         private set
     var activeBackend by mutableStateOf("")
         private set
     var ocrBackend by mutableStateOf("")
+        private set
+    var yoloBackend by mutableStateOf("")
+        private set
+    var isNavReady by mutableStateOf(false)
         private set
     var isModelReady by mutableStateOf(false)
         private set
@@ -82,47 +100,115 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadModels() {
         viewModelScope.launch {
             val app = getApplication<Application>()
+            val yoloFile = File(app.filesDir, "yolo_nav.tflite")
             val llmFile = File(app.filesDir, "model.litertlm")
             val detFile = File(app.filesDir, "ppocr_det_fp16.tflite")
             val recFile = File(app.filesDir, "ppocr_rec_fp16.tflite")
             val dictFile = File(app.filesDir, "ppocrv5_dict.txt")
 
-            val missing = listOf(llmFile, detFile, recFile, dictFile).filterNot { it.exists() }
-            if (missing.isNotEmpty()) {
-                statusText = "Missing model file(s):\n${missing.joinToString("\n") { it.name }}"
-                return@launch
+            val notes = mutableListOf<String>()
+
+            // 1. Load Navigation YOLO independently so Nav Mode works even without Gemma/OCR files
+            if (yoloFile.exists()) {
+                statusText = "Loading YOLO26n navigation detector..."
+                try {
+                    yoloBackend = yoloDetector.initialize(yoloFile.absolutePath)
+                    isNavReady = true
+                    fastLoopText = "Nav ($yoloBackend): Scanning..."
+                } catch (e: Exception) {
+                    Log.e("VisionAssist", "YOLO init failed", e)
+                    notes.add("YOLO failed: ${e.message}")
+                }
+            } else {
+                notes.add("Nav model missing: yolo_nav.tflite")
             }
 
-            statusText = "Loading PP-OCRv5 & Gemma 4 E2B..."
-            try {
-                ocrBackend = ocrEngine.initialize(
-                    detPath = detFile.absolutePath,
-                    recPath = recFile.absolutePath,
-                    dictPath = dictFile.absolutePath,
-                )
-
-                val initResult = llmManager.initialize(
-                    modelPath = llmFile.absolutePath,
-                    cacheDir = app.cacheDir.absolutePath,
-                )
-                activeBackend = initResult.backendLabel
-                isModelReady = true
-
-                val diagLine = initResult.gpuDiagnostic?.let { "\nNote: $it" }.orEmpty()
-                statusText =
-                    "Ready (VLM: $activeBackend | OCR: PP-OCRv5 $ocrBackend).$diagLine\nPress Volume Down to capture and ask."
-                speak("Vision assist is ready.", flush = true)
-            } catch (e: Exception) {
-                Log.e("VisionAssist", "Init failed", e)
-                statusText = "Failed to load models:\n${e.message}"
+            // 2. Load Reading OCR + Gemma 4 VLM independently
+            val missingReading = listOf(llmFile, detFile, recFile, dictFile).filterNot { it.exists() }
+            if (missingReading.isEmpty()) {
+                statusText = "Loading PP-OCRv5 & Gemma 4 E2B..."
+                try {
+                    ocrBackend = ocrEngine.initialize(
+                        detPath = detFile.absolutePath,
+                        recPath = recFile.absolutePath,
+                        dictPath = dictFile.absolutePath,
+                    )
+                    val initResult = llmManager.initialize(
+                        modelPath = llmFile.absolutePath,
+                        cacheDir = app.cacheDir.absolutePath,
+                    )
+                    activeBackend = initResult.backendLabel
+                    isModelReady = true
+                    initResult.gpuDiagnostic?.let { notes.add("VLM note: $it") }
+                } catch (e: Exception) {
+                    Log.e("VisionAssist", "Reading/VLM init failed", e)
+                    notes.add("VLM/OCR failed: ${e.message}")
+                }
+            } else {
+                notes.add("Reading/VLM files missing: ${missingReading.joinToString(", ") { it.name }}")
             }
+
+            // Default to whichever mode is installed
+            if (!isNavReady && isModelReady) {
+                activeMode = AppMode.READING
+                fastLoopText = "Fast OCR: Listening..."
+            }
+
+            statusText = when {
+                isNavReady && isModelReady -> {
+                    val extra = if (notes.isNotEmpty()) "\n${notes.joinToString("\n")}" else ""
+                    "Ready (YOLO: $yoloBackend | VLM: $activeBackend | OCR: $ocrBackend).$extra"
+                }
+                isNavReady -> {
+                    "Navigation Mode ready (YOLO: $yoloBackend).\n${notes.joinToString("\n")}"
+                }
+                isModelReady -> {
+                    "Reading Mode ready (VLM: $activeBackend | OCR: $ocrBackend).\n${notes.joinToString("\n")}"
+                }
+                else -> {
+                    "No model files found in app filesDir:\n${notes.joinToString("\n")}"
+                }
+            }
+
+            when {
+                isNavReady && isModelReady -> speak("Vision assist is ready. Navigation mode.", flush = true)
+                isNavReady -> speak("Navigation mode is ready.", flush = true)
+                isModelReady -> speak("Vision assist is ready.", flush = true)
+            }
+        }
+    }
+
+    fun switchMode() {
+        activeMode = if (activeMode == AppMode.NAVIGATION) AppMode.READING else AppMode.NAVIGATION
+        hazardTracker.reset()
+        latestHazards = emptyList()
+
+        if (activeMode == AppMode.NAVIGATION) {
+            fastLoopText = when {
+                !isNavReady -> "Nav: yolo_nav.tflite missing"
+                isFastLoopEnabled -> "Nav ($yoloBackend): Scanning..."
+                else -> "Nav: Paused"
+            }
+            speak("Navigation mode.", flush = true)
+        } else {
+            fastLoopText = when {
+                !isModelReady -> "Fast OCR: Reading models missing"
+                isFastLoopEnabled -> "Fast OCR: Listening..."
+                else -> "Fast OCR: Paused"
+            }
+            speak("Reading mode.", flush = true)
         }
     }
 
     fun toggleFastLoop() {
         isFastLoopEnabled = !isFastLoopEnabled
-        fastLoopText = if (isFastLoopEnabled) "Fast OCR: Listening..." else "Fast OCR: Paused"
-        speak(if (isFastLoopEnabled) "Fast reading on." else "Fast reading paused.", flush = true)
+        if (activeMode == AppMode.NAVIGATION) {
+            fastLoopText = if (isFastLoopEnabled) "Nav ($yoloBackend): Scanning..." else "Nav: Paused"
+            speak(if (isFastLoopEnabled) "Obstacle alerts on." else "Obstacle alerts paused.", flush = true)
+        } else {
+            fastLoopText = if (isFastLoopEnabled) "Fast OCR: Listening..." else "Fast OCR: Paused"
+            speak(if (isFastLoopEnabled) "Fast reading on." else "Fast reading paused.", flush = true)
+        }
     }
 
     fun setVoiceListening(active: Boolean) {
@@ -132,18 +218,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Continuous headless 480p/720p stream: keeps 3A autofocus warm, feeds Loop A Fast OCR, and holds a dark-frame fallback. */
+    /** Continuous headless 720p stream: keeps 3A autofocus warm and feeds Loop A (YOLO Nav or Fast OCR). */
     fun onNavigationFrame(image: ImageProxy) {
         val now = SystemClock.elapsedRealtime()
         val needFallbackSnapshot = now - lastStreamCopyMs >= 500L
-        val needFastOcr = isModelReady &&
-                !isThinking &&
-                !isListeningForVoice &&
-                isFastLoopEnabled &&
-                (now - lastFastOcrMs >= 2200L) &&
-                isFastOcrBusy.compareAndSet(false, true)
 
-        if (!needFallbackSnapshot && !needFastOcr) {
+        val canRunLoopA = !isThinking && !isListeningForVoice && isFastLoopEnabled
+        val needFastNav = activeMode == AppMode.NAVIGATION &&
+                isNavReady &&
+                canRunLoopA &&
+                (now - lastNavMs >= 400L) &&
+                isFastLoopBusy.compareAndSet(false, true)
+
+        val needFastOcr = activeMode == AppMode.READING &&
+                isModelReady &&
+                canRunLoopA &&
+                (now - lastFastOcrMs >= 2200L) &&
+                isFastLoopBusy.compareAndSet(false, true)
+
+        if (!needFallbackSnapshot && !needFastNav && !needFastOcr) {
             image.close()
             return
         }
@@ -151,7 +244,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val upright = try {
             image.use { proxy -> extractUprightBitmap(proxy) }
         } catch (e: Exception) {
-            if (needFastOcr) isFastOcrBusy.set(false)
+            if (needFastNav || needFastOcr) isFastLoopBusy.set(false)
             return
         }
 
@@ -164,40 +257,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        if (needFastOcr) {
-            lastFastOcrMs = now
-            viewModelScope.launch(Dispatchers.Default) {
-                try {
-                    val page = ocrEngine.recognizeFastSigns(upright)
-                    if (page.lines.isNotEmpty() && !isListeningForVoice && !isThinking) {
-                        val candidate = page.lines.take(2).joinToString(" ") { it.text }
-                        val key = candidate.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
-                        if (key.length >= 3) {
-                            val ts = SystemClock.elapsedRealtime()
-                            val shouldSpeak = synchronized(recentSpokenSigns) {
-                                recentSpokenSigns.entries.removeAll { ts - it.value > 8000L }
-                                if (recentSpokenSigns[key] == null) {
-                                    recentSpokenSigns[key] = ts
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            if (shouldSpeak && !isListeningForVoice && !isThinking) {
-                                fastLoopText = "Fast OCR (${page.ocrMs}ms): $candidate"
-                                speak(candidate, flush = false)
-                            }
+        when {
+            needFastNav -> {
+                lastNavMs = now
+                viewModelScope.launch {
+                    try {
+                        val frameResult = yoloDetector.detect(upright)
+                        val (hazards, alert) = hazardTracker.evaluate(frameResult.detections)
+                        latestHazards = hazards
+
+                        if (alert != null && !isListeningForVoice && !isThinking && activeMode == AppMode.NAVIGATION) {
+                            fastLoopText = "Nav (${frameResult.inferenceMs}ms): ${alert.spokenMessage}"
+                            speak(alert.spokenMessage, flush = alert.isUrgent)
+                        } else if (hazards.isNotEmpty()) {
+                            val top = hazards.first()
+                            fastLoopText =
+                                "Nav (${frameResult.inferenceMs}ms): ${top.label} (${top.zone.name.lowercase()}, ${top.proximity.name.lowercase()})"
+                        } else {
+                            fastLoopText = "Nav (${frameResult.inferenceMs}ms): Clear"
                         }
+                    } catch (e: Exception) {
+                        Log.w("VisionAssist", "YOLO Nav error: ${e.message}")
+                    } finally {
+                        upright.recycle()
+                        isFastLoopBusy.set(false)
                     }
-                } catch (e: Exception) {
-                    Log.w("VisionAssist", "Fast OCR error: ${e.message}")
-                } finally {
-                    upright.recycle()
-                    isFastOcrBusy.set(false)
                 }
             }
-        } else {
-            upright.recycle()
+
+            needFastOcr -> {
+                lastFastOcrMs = now
+                viewModelScope.launch(Dispatchers.Default) {
+                    try {
+                        val page = ocrEngine.recognizeFastSigns(upright)
+                        if (page.lines.isNotEmpty() && !isListeningForVoice && !isThinking && activeMode == AppMode.READING) {
+                            val candidate = page.lines.take(2).joinToString(" ") { it.text }
+                            val key = candidate.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+                            if (key.length >= 3) {
+                                val ts = SystemClock.elapsedRealtime()
+                                val shouldSpeak = synchronized(recentSpokenSigns) {
+                                    recentSpokenSigns.entries.removeAll { ts - it.value > 8000L }
+                                    if (recentSpokenSigns[key] == null) {
+                                        recentSpokenSigns[key] = ts
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                if (shouldSpeak && !isListeningForVoice && !isThinking) {
+                                    fastLoopText = "Fast OCR (${page.ocrMs}ms): $candidate"
+                                    speak(candidate, flush = false)
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w("VisionAssist", "Fast OCR error: ${e.message}")
+                    } finally {
+                        upright.recycle()
+                        isFastLoopBusy.set(false)
+                    }
+                }
+            }
+
+            else -> upright.recycle()
         }
     }
 
@@ -220,12 +342,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val captureInNavMode = activeMode == AppMode.NAVIGATION
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val prepared = processCaptureWithPpOcr(capturedBitmap)
+                val prepared = processCapture(capturedBitmap, skipOcr = captureInNavMode)
                 Log.d(
                     "VisionAssist",
-                    "PP-OCRv5 (${ocrBackend}) ${prepared.ocrMs}ms | angle=${prepared.orientationDeg}° | fallback=${prepared.usedFallbackStream} | cropped=${prepared.croppedImageBytes != null}",
+                    "Capture prep (${if (captureInNavMode) "NAV" else "OCR ${prepared.ocrMs}ms"}) | angle=${prepared.orientationDeg}° | fallback=${prepared.usedFallbackStream} | cropped=${prepared.croppedImageBytes != null}",
                 )
                 deferred.complete(prepared)
             } catch (e: Exception) {
@@ -235,7 +358,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Fallback entry if ImageCapture itself errored out: uses the warm stream frame seamlessly. */
+    /** Fallback entry if ImageCapture errors out: uses the warm stream frame seamlessly. */
     fun prepareFromLatestStreamFallback() {
         if (!isModelReady || isThinking) return
         val fallback = synchronized(latestFrameLock) {
@@ -246,9 +369,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingCapture?.cancel()
         pendingCapture = deferred
 
+        val captureInNavMode = activeMode == AppMode.NAVIGATION
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                deferred.complete(processCaptureWithPpOcr(fallback, alreadyFallback = true))
+                deferred.complete(
+                    processCapture(fallback, alreadyFallback = true, skipOcr = captureInNavMode)
+                )
             } catch (e: Exception) {
                 deferred.completeExceptionally(e)
             }
@@ -257,8 +383,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun submitCapturedQuestion(spokenQuestion: String) {
         setVoiceListening(false)
+        val isNav = activeMode == AppMode.NAVIGATION
         val question = spokenQuestion.trim().ifEmpty {
-            "Describe what is directly in front of me and read any important text."
+            if (isNav) {
+                "Is the path directly ahead clear? Mention any obstacles, stairs, curbs, or doorways."
+            } else {
+                "Describe what is directly in front of me and read any important text."
+            }
         }
         val deferred = pendingCapture ?: return
         pendingCapture = null
@@ -272,8 +403,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             try {
                 val capture = deferred.await()
-                val useCrop = capture.croppedImageBytes != null && !isBroadSceneQuestion(question)
-                val chosenImage = if (useCrop) capture.croppedImageBytes!! else capture.fullImageBytes
+                val cropBytes = capture.croppedImageBytes
+                val useCrop = !isNav && cropBytes != null && !isBroadSceneQuestion(question)
+                val chosenImage = if (useCrop && cropBytes != null) cropBytes else capture.fullImageBytes
+                val hints = if (isNav) hazardTracker.formatVlmHints(latestHazards) else capture.ocrHints
 
                 val fullReply = StringBuilder()
                 val sentenceBuffer = StringBuilder()
@@ -281,8 +414,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 llmManager.startNewPhotoSessionStream(
                     imageBytes = chosenImage,
-                    ocrHints = capture.ocrHints,
+                    ocrHints = hints,
                     userQuestion = question,
+                    isNavigationMode = isNav,
                 ).collect { chunk ->
                     fullReply.append(chunk)
                     sentenceBuffer.append(chunk)
@@ -303,14 +437,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val totalSec = (SystemClock.elapsedRealtime() - startMs) / 1000.0
                 val cropTag = if (useCrop) "SmartCrop" else "FullFrame"
                 val srcTag = if (capture.usedFallbackStream) "Stream" else "HiRes"
-                val ocrPreview = capture.ocrHints
-                    .replace("\n", " | ")
-                    .take(120)
-                    .ifBlank { "(none)" }
+                val hintPreview = hints.replace("\n", " | ").take(120).ifBlank { "(none)" }
+                val modeTag = if (isNav) "NAV" else "PP-OCRv5($ocrBackend): ${capture.ocrMs}ms"
 
                 hasActivePhoto = true
                 statusText =
-                    "${fullReply.toString().trim()}\n\n[$activeBackend | $srcTag-$cropTag: ${"%.1f".format(totalSec)}s | PP-OCRv5($ocrBackend): ${capture.ocrMs}ms]\nOCR: $ocrPreview"
+                    "${fullReply.toString().trim()}\n\n[$activeBackend | $srcTag-$cropTag: ${"%.1f".format(totalSec)}s | $modeTag]\nHints: $hintPreview"
             } catch (e: Exception) {
                 Log.e("VisionAssist", "Vision inference failed", e)
                 statusText = "Vision error:\n${e.message}"
@@ -371,9 +503,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun processCaptureWithPpOcr(
+    private suspend fun processCapture(
         initialBitmap: Bitmap,
         alreadyFallback: Boolean = false,
+        skipOcr: Boolean = false,
     ): PreparedCapture {
         var working = initialBitmap
         var usedFallback = alreadyFallback
@@ -394,6 +527,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         try {
+            if (skipOcr) {
+                val fullJpeg = encodeJpeg(working, maxEdgePx = 896)
+                return PreparedCapture(
+                    fullImageBytes = fullJpeg,
+                    croppedImageBytes = null,
+                    ocrHints = "",
+                    ocrMs = 0L,
+                    orientationDeg = 0,
+                    usedFallbackStream = usedFallback,
+                )
+            }
+
             // Two-stage PP-OCRv5: detects at 640x640, crops lines directly from full-res pixels
             val page = ocrEngine.recognizeDetailed(working)
             val boxes = page.lines.map { it.box }
@@ -446,7 +591,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val boxW = right - left
         val boxH = bottom - top
-        // Skip cropping on a single tiny stray number like "10"
         if (boxes.size == 1 && (boxW < source.width * 0.22f && boxH < source.height * 0.15f)) {
             return null
         }
@@ -477,7 +621,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var x = stepX / 2
             while (x < bitmap.width) {
                 val px = bitmap.getPixel(x, y)
-                val luma = (((px shr 16) and 0xFF) * 77 + ((px shr 8) and 0xFF) * 150 + (px and 0xFF) * 29) shr 8
+                val luma =
+                    (((px shr 16) and 0xFF) * 77 + ((px shr 8) and 0xFF) * 150 + (px and 0xFF) * 29) shr 8
                 sum += luma
                 count++
                 x += stepX
@@ -554,6 +699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             latestStreamBitmap?.recycle()
             latestStreamBitmap = null
         }
+        yoloDetector.close()
         ocrEngine.close()
         llmManager.close()
         tts?.shutdown()
