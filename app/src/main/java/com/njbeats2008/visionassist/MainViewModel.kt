@@ -6,9 +6,11 @@ import android.graphics.Matrix
 import android.graphics.Rect
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.camera.core.ImageProxy
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -25,7 +27,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
+enum class AppMode { HOME, NAVIGATION, READER }
 enum class ThinkMode { AUTO, ON, OFF }
+
+private data class NavCooldownEntry(
+    val timestampMs: Long,
+    val lastDistanceMeters: Float,
+    val lastUrgency: HazardUrgency,
+)
 
 private data class ParsedDateCandidate(
     val normalizedText: String,
@@ -56,9 +65,23 @@ private class PreparedCapture(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val llmManager = LlmManager()
     private val ocrEngine = PpOcrEngine()
+    private val navEngine = NavigationEngine()
+
+    private val spatialFeedback = SpatialFeedbackEngine(application) { strong ->
+        viewModelScope.launch(Dispatchers.Main.immediate) {
+            if (strong) criticalAlertTick++ else gentleHapticTick++
+        }
+    }
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+
+    // Strict TTS speech-completion state + automatic sonar ducking
+    private val isTtsSpeaking = AtomicBoolean(false)
+    @Volatile private var activeSpeechIsCritical = false
+    @Volatile private var lastTtsStartMs = 0L
+    @Volatile private var lastTtsEndMs = 0L
+    @Volatile private var isActivityForeground = true
 
     @Volatile private var pendingCapture: CompletableDeferred<PreparedCapture>? = null
     @Volatile private var activePhotoOcrContext: String = ""
@@ -67,17 +90,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var latestStreamBitmap: Bitmap? = null
     private var lastStreamCopyMs = 0L
 
+    // Background stream throttling & track-aware cooldowns
     @Volatile private var isListeningForVoice = false
-    private val isFastOcrBusy = AtomicBoolean(false)
-    @Volatile private var lastFastOcrMs = 0L
+    private val isStreamBusy = AtomicBoolean(false)
+    @Volatile private var lastStreamProcessMs = 0L
     private val recentSpokenSigns = LinkedHashMap<String, Long>()
     @Volatile private var lastPendingFastKey: String? = null
+    private val recentSpokenTracks = LinkedHashMap<Int, NavCooldownEntry>()
+    private val recentSpokenLabels = LinkedHashMap<String, NavCooldownEntry>()
+    @Volatile private var latestNavSnapshot: NavFrameResult? = null
 
+    var appMode by mutableStateOf(AppMode.HOME)
+        private set
     var statusText by mutableStateOf("Starting up...")
         private set
-    var fastLoopText by mutableStateOf("Fast OCR: Idle")
+    var navHeadline by mutableStateOf("Point phone ahead to scan path")
         private set
-    var isFastLoopEnabled by mutableStateOf(true)
+    var navTelemetry by mutableStateOf("L: --  |  C: --  |  R: --")
+        private set
+    var isNavPaused by mutableStateOf(false)
+        private set
+    var isSonarEnabled by mutableStateOf(true)
+        private set
+    var isNavReady by mutableStateOf(false)
+        private set
+    var navBackend by mutableStateOf("")
+        private set
+    var criticalAlertTick by mutableIntStateOf(0)
+        private set
+    var gentleHapticTick by mutableIntStateOf(0)
+        private set
+    var isFastOcrEnabled by mutableStateOf(false)
+        private set
+    var fastOcrText by mutableStateOf("Fast OCR: Off")
         private set
     var thinkMode by mutableStateOf(ThinkMode.AUTO)
         private set
@@ -101,6 +146,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                     tts?.language = Locale.US
                 }
+                tts?.setSpeechRate(1.05f)
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        isTtsSpeaking.set(true)
+                        spatialFeedback.setTtsSpeaking(true)
+                        lastTtsStartMs = SystemClock.elapsedRealtime()
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        isTtsSpeaking.set(false)
+                        activeSpeechIsCritical = false
+                        spatialFeedback.setTtsSpeaking(false)
+                        lastTtsEndMs = SystemClock.elapsedRealtime()
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        isTtsSpeaking.set(false)
+                        activeSpeechIsCritical = false
+                        spatialFeedback.setTtsSpeaking(false)
+                        lastTtsEndMs = SystemClock.elapsedRealtime()
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        isTtsSpeaking.set(false)
+                        activeSpeechIsCritical = false
+                        spatialFeedback.setTtsSpeaking(false)
+                        lastTtsEndMs = SystemClock.elapsedRealtime()
+                    }
+                })
                 ttsReady = true
             }
         }
@@ -114,20 +189,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val detFile = File(app.filesDir, "ppocr_det_fp16.tflite")
             val recFile = File(app.filesDir, "ppocr_rec_fp16.tflite")
             val dictFile = File(app.filesDir, "ppocrv5_dict.txt")
+            val yoloDetFile = File(app.filesDir, "yolo26n.tflite")
+            val yoloDepthFile = File(app.filesDir, "yolo26n-depth.tflite")
 
-            val missing = listOf(llmFile, detFile, recFile, dictFile).filterNot { it.exists() }
-            if (missing.isNotEmpty()) {
-                statusText = "Missing model file(s):\n${missing.joinToString("\n") { it.name }}"
+            val missingCore = listOf(llmFile, detFile, recFile, dictFile).filterNot { it.exists() }
+            if (missingCore.isNotEmpty()) {
+                statusText = "Missing model file(s):\n${missingCore.joinToString("\n") { it.name }}"
                 return@launch
             }
 
-            statusText = "Loading PP-OCRv5 & Gemma 4 E2B..."
+            statusText = "Loading PP-OCRv5, YOLO26 & Gemma 4 E2B..."
             try {
                 ocrBackend = ocrEngine.initialize(
                     detPath = detFile.absolutePath,
                     recPath = recFile.absolutePath,
                     dictPath = dictFile.absolutePath,
                 )
+
+                if (yoloDetFile.exists() && yoloDepthFile.exists()) {
+                    try {
+                        navBackend = navEngine.initialize(
+                            detPath = yoloDetFile.absolutePath,
+                            depthPath = yoloDepthFile.absolutePath,
+                        )
+                        isNavReady = true
+                    } catch (e: Exception) {
+                        Log.w("VisionAssist", "YOLO26 nav init failed: ${e.message}")
+                        isNavReady = false
+                    }
+                } else {
+                    isNavReady = false
+                }
 
                 val initResult = llmManager.initialize(
                     modelPath = llmFile.absolutePath,
@@ -136,10 +228,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeBackend = initResult.backendLabel
                 isModelReady = true
 
+                val navPart = if (isNavReady) " | Nav: YOLO26 $navBackend" else " | Nav: Missing"
                 val diagLine = initResult.gpuDiagnostic?.let { "\nNote: $it" }.orEmpty()
-                statusText =
-                    "Ready (VLM: $activeBackend | OCR: PP-OCRv5 $ocrBackend).$diagLine\nPress Volume Down to capture and ask."
-                speak("Vision assist is ready.", flush = true)
+                statusText = "Ready (VLM: $activeBackend | OCR: $ocrBackend$navPart).$diagLine"
+                speak(
+                    if (isNavReady) {
+                        "Ready. Volume Up for navigation, Volume Down for reader."
+                    } else {
+                        "Ready. Press Volume Down for reader mode."
+                    },
+                    flush = true,
+                )
             } catch (e: Exception) {
                 Log.e("VisionAssist", "Init failed", e)
                 statusText = "Failed to load models:\n${e.message}"
@@ -147,11 +246,124 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun toggleFastLoop() {
-        isFastLoopEnabled = !isFastLoopEnabled
+    private fun syncSonarActiveState() {
+        val shouldRun = isActivityForeground && appMode == AppMode.NAVIGATION && !isNavPaused && isNavReady
+        spatialFeedback.setActive(shouldRun)
+    }
+
+    fun setActivityForeground(foreground: Boolean) {
+        isActivityForeground = foreground
+        syncSonarActiveState()
+    }
+
+    fun enterNavigationMode() {
+        if (!isModelReady) return
+        if (!isNavReady) {
+            speak("Navigation models are not loaded.", flush = true)
+            return
+        }
+        cancelPendingCapture()
+        stopTtsCleanly()
+        tts?.setSpeechRate(1.30f)
+        navEngine.resetTemporalState()
+        synchronized(recentSpokenTracks) {
+            recentSpokenTracks.clear()
+            recentSpokenLabels.clear()
+        }
+        latestNavSnapshot = null
+        lastTtsEndMs = 0L
+        isNavPaused = false
+        navHeadline = "Scanning path ahead..."
+        navTelemetry = "L: --  |  C: --  |  R: --"
+        appMode = AppMode.NAVIGATION
+        syncSonarActiveState()
+        speak("Navigation on.", flush = true)
+    }
+
+    fun enterReaderMode() {
+        if (!isModelReady) return
+        stopTtsCleanly()
+        tts?.setSpeechRate(1.05f)
+        navEngine.resetTemporalState()
+        isNavPaused = false
+        appMode = AppMode.READER
+        syncSonarActiveState()
+        if (statusText.startsWith("Ready") || statusText.startsWith("Starting")) {
+            statusText = "Reader ready.\nPress Volume Down to capture and ask."
+        }
+        speak("Reader mode.", flush = true)
+    }
+
+    fun returnToHome() {
+        cancelPendingCapture()
+        stopTtsCleanly()
+        tts?.setSpeechRate(1.05f)
+        navEngine.resetTemporalState()
+        appMode = AppMode.HOME
+        syncSonarActiveState()
+        speak("Home. Volume Up for navigation, Volume Down for reader.", flush = true)
+    }
+
+    fun toggleNavPause() {
+        if (appMode != AppMode.NAVIGATION) return
+        isNavPaused = !isNavPaused
+        syncSonarActiveState()
+        if (isNavPaused) {
+            stopTtsCleanly()
+            navHeadline = "Navigation paused"
+            speak("Paused.", flush = true)
+        } else {
+            navEngine.resetTemporalState()
+            synchronized(recentSpokenTracks) {
+                recentSpokenTracks.clear()
+                recentSpokenLabels.clear()
+            }
+            lastTtsEndMs = 0L
+            navHeadline = "Scanning path ahead..."
+            speak("Resumed.", flush = true)
+        }
+    }
+
+    fun toggleSpatialSonar() {
+        isSonarEnabled = !isSonarEnabled
+        spatialFeedback.setSonarEnabled(isSonarEnabled)
+        speak(if (isSonarEnabled) "Spatial sonar on." else "Spatial sonar off.", flush = true)
+    }
+
+    fun updateScreenGravity(gx: Float, gy: Float, gz: Float) {
+        navEngine.updateScreenGravity(gx, gy, gz)
+    }
+
+    fun updateCameraIntrinsics(focalMm: Float, sensorLongMm: Float, sensorShortMm: Float) {
+        navEngine.updateCameraIntrinsics(focalMm, sensorLongMm, sensorShortMm)
+    }
+
+    /** Speaks a concise on-demand spatial readout of path clearance and nearest tracked obstacle. */
+    fun announceSurroundingsNow() {
+        if (appMode != AppMode.NAVIGATION) return
+        val snap = latestNavSnapshot
+        if (snap == null) {
+            speak("Still scanning.", flush = true)
+            return
+        }
+        val hazard = snap.primaryHazard
+        val phrase = if (hazard != null) {
+            val labelCap = hazard.label.replaceFirstChar { it.titlecase(Locale.US) }
+            val escape = snap.suggestedEscape?.let { ", $it" }.orEmpty()
+            "$labelCap ${hazard.zone.spoken}, ${formatMetersSpoken(hazard.distanceMeters)}$escape."
+        } else if (snap.centerClearanceMeters.isFinite()) {
+            "Path clear, ${formatMetersSpoken(snap.centerClearanceMeters)}."
+        } else {
+            "Path clear ahead."
+        }
+        speak(phrase, flush = true, isCritical = false)
+    }
+
+    fun toggleFastOcrInReader() {
+        isFastOcrEnabled = !isFastOcrEnabled
         lastPendingFastKey = null
-        fastLoopText = if (isFastLoopEnabled) "Fast OCR: Listening..." else "Fast OCR: Paused"
-        speak(if (isFastLoopEnabled) "Fast reading on." else "Fast reading paused.", flush = true)
+        fastOcrText = if (isFastOcrEnabled) "Fast OCR: On" else "Fast OCR: Off"
+        speak(if (isFastOcrEnabled) "Fast reading on." else "Fast reading off.", flush = true)
     }
 
     fun cycleThinkMode() {
@@ -161,9 +373,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ThinkMode.OFF -> ThinkMode.AUTO
         }
         val spoken = when (thinkMode) {
-            ThinkMode.AUTO -> "Deep thinking auto."
-            ThinkMode.ON -> "Deep thinking always on."
-            ThinkMode.OFF -> "Deep thinking off."
+            ThinkMode.AUTO -> "Thinking auto."
+            ThinkMode.ON -> "Thinking on."
+            ThinkMode.OFF -> "Thinking off."
         }
         speak(spoken, flush = true)
     }
@@ -172,22 +384,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         isListeningForVoice = active
         if (active) {
             lastPendingFastKey = null
-            tts?.stop()
+            stopTtsCleanly()
         }
     }
 
-    /** Continuous headless 720p stream: keeps 3A autofocus warm, feeds Loop A Fast OCR, and holds a dark-frame fallback. */
+    /** Continuous headless 720p stream: keeps 3A warm, caches fallback frame, and runs ONLY the active mode's engine. */
     fun onNavigationFrame(image: ImageProxy) {
         val now = SystemClock.elapsedRealtime()
-        val needFallbackSnapshot = now - lastStreamCopyMs >= 500L
-        val needFastOcr = isModelReady &&
+        val mode = appMode
+        val needFallbackSnapshot = (mode == AppMode.READER) && (now - lastStreamCopyMs >= 500L)
+
+        val runNav = mode == AppMode.NAVIGATION &&
+                isModelReady &&
+                isNavReady &&
+                !isNavPaused &&
+                (now - lastStreamProcessMs >= 45L)
+
+        val runFastOcr = mode == AppMode.READER &&
+                isModelReady &&
                 !isThinking &&
                 !isListeningForVoice &&
-                isFastLoopEnabled &&
-                (now - lastFastOcrMs >= 1200L) &&
-                isFastOcrBusy.compareAndSet(false, true)
+                isFastOcrEnabled &&
+                (now - lastStreamProcessMs >= 1200L)
 
-        if (!needFallbackSnapshot && !needFastOcr) {
+        val shouldProcess = (runNav || runFastOcr) && isStreamBusy.compareAndSet(false, true)
+
+        if (!needFallbackSnapshot && !shouldProcess) {
             image.close()
             return
         }
@@ -195,7 +417,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val upright = try {
             image.use { proxy -> extractUprightBitmap(proxy) }
         } catch (e: Exception) {
-            if (needFastOcr) isFastOcrBusy.set(false)
+            if (shouldProcess) isStreamBusy.set(false)
             return
         }
 
@@ -208,43 +430,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        if (needFastOcr) {
-            lastFastOcrMs = now
+        if (shouldProcess) {
+            lastStreamProcessMs = now
             viewModelScope.launch(Dispatchers.Default) {
                 try {
-                    val page = ocrEngine.recognizeFastSigns(upright)
-                    if (page.lines.isEmpty()) {
-                        lastPendingFastKey = null
-                    } else if (!isListeningForVoice && !isThinking) {
-                        val topLines = page.lines.take(2)
-                        val candidate = topLines.joinToString(" ") { it.text }
-                        val key = candidate.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
-                        val avgConf = topLines.map { it.confidence }.average().toFloat()
-                        val confirmed = avgConf >= 0.90f || key == lastPendingFastKey
-                        lastPendingFastKey = key
-
-                        if (confirmed && key.length >= 3) {
-                            val ts = SystemClock.elapsedRealtime()
-                            val shouldSpeak = synchronized(recentSpokenSigns) {
-                                recentSpokenSigns.entries.removeAll { ts - it.value > 8000L }
-                                if (recentSpokenSigns[key] == null) {
-                                    recentSpokenSigns[key] = ts
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            if (shouldSpeak && !isListeningForVoice && !isThinking) {
-                                fastLoopText = "Fast: ${candidate.take(22)}"
-                                speak(candidate, flush = false)
-                            }
+                    if (runNav) {
+                        val navResult = navEngine.analyzeFrame(upright)
+                        if (appMode == AppMode.NAVIGATION && !isNavPaused) {
+                            handleNavResult(navResult)
+                        }
+                    } else if (runFastOcr) {
+                        val page = ocrEngine.recognizeFastSigns(upright)
+                        if (page.lines.isEmpty()) {
+                            lastPendingFastKey = null
+                        } else if (appMode == AppMode.READER && !isListeningForVoice && !isThinking) {
+                            handleFastOcrResult(page)
                         }
                     }
                 } catch (e: Exception) {
-                    Log.w("VisionAssist", "Fast OCR error: ${e.message}")
+                    Log.w("VisionAssist", "Stream processing error: ${e.message}")
                 } finally {
                     upright.recycle()
-                    isFastOcrBusy.set(false)
+                    isStreamBusy.set(false)
                 }
             }
         } else {
@@ -252,7 +459,176 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Processes the full-ISP 5MP capture (including multi-scale OCR & focused stamp zoom) while the user speaks. */
+    private fun handleNavResult(result: NavFrameResult) {
+        latestNavSnapshot = result
+        if (result.phoneAimedOffHorizon) {
+            spatialFeedback.updateCue(null)
+            navHeadline = "Hold phone level ahead"
+            navTelemetry = "Pitch: ${result.pitchDeg}° (paused while lowered)"
+            return
+        }
+
+        val lStr = if (result.leftClearanceMeters.isFinite()) "${"%.1f".format(result.leftClearanceMeters)}m" else "--"
+        val cStr = if (result.centerClearanceMeters.isFinite()) "${"%.1f".format(result.centerClearanceMeters)}m" else "--"
+        val rStr = if (result.rightClearanceMeters.isFinite()) "${"%.1f".format(result.rightClearanceMeters)}m" else "--"
+        val speedStr = if (result.closingSpeedMps > 0.25f) " | v:${"%.1f".format(result.closingSpeedMps)}" else ""
+        val trkStr = if (result.trackedCount > 0) " | Trk:${result.trackedCount}" else ""
+        navTelemetry = "L: $lStr  |  C: $cStr  |  R: $rStr\n[Det:${result.detMs}ms | Depth:${result.depthMs}ms | Pitch:${result.pitchDeg}° | Flr:${"%.1f".format(result.floorHeightMeters)}m$speedStr$trkStr]"
+
+        val hazard = result.primaryHazard
+        if (hazard == null) {
+            spatialFeedback.updateCue(null)
+            navHeadline = "Path clear ahead"
+            return
+        }
+
+        // Feed continuous spatial sonar & distance-coded haptics every frame (< 20 ms reaction)
+        spatialFeedback.updateCue(
+            SpatialCue(
+                distanceMeters = hazard.distanceMeters,
+                azimuthDeg = hazard.azimuthDeg,
+                urgency = hazard.urgency,
+                isOverhead = hazard.isOverhead,
+                isApproachingFast = hazard.isApproachingFast,
+            )
+        )
+
+        val distStr = "%.1f".format(hazard.distanceMeters)
+        val fastTag = if (hazard.isApproachingFast) " [FAST]" else ""
+        val escapeSuffix = result.suggestedEscape?.let { " ($it)" }.orEmpty()
+        navHeadline = "${hazard.label.replaceFirstChar { it.titlecase(Locale.US) }} ${hazard.zone.spoken} — ${distStr}m$fastTag$escapeSuffix"
+
+        if (hazard.urgency == HazardUrgency.INFO) return
+
+        val now = SystemClock.elapsedRealtime()
+        val incomingCritical = hazard.urgency == HazardUrgency.CRITICAL
+        val speakingNow = isCurrentlySpeaking(now)
+
+        // Strict utterance arbitration: never cut off active speech unless CRITICAL overrides non-critical
+        if (speakingNow) {
+            if (!incomingCritical || activeSpeechIsCritical || (now - lastTtsStartMs < 250L)) {
+                return
+            }
+        } else {
+            val minGapAfterSpeechMs = if (incomingCritical) 650L else 1200L
+            if (lastTtsEndMs > 0L && (now - lastTtsEndMs) < minGapAfterSpeechMs) {
+                return
+            }
+        }
+
+        // Track-ID aware TTS cooldown: announce once per tracked object, repeat only on escalation or major closure
+        val labelKey = "${hazard.label}_${hazard.zone.name}"
+        val sameTrackCooldownMs = if (incomingCritical) 2200L else 4500L
+        val sameLabelCooldownMs = if (incomingCritical) 1800L else 3400L
+
+        val shouldSpeak = synchronized(recentSpokenTracks) {
+            recentSpokenTracks.entries.removeAll { now - it.value.timestampMs > 10000L }
+            recentSpokenLabels.entries.removeAll { now - it.value.timestampMs > 10000L }
+
+            val prevByTrack = recentSpokenTracks[hazard.trackId]
+            val prevByLabel = recentSpokenLabels[labelKey]
+
+            val escalated = prevByTrack != null &&
+                    prevByTrack.lastUrgency != HazardUrgency.CRITICAL &&
+                    incomingCritical
+            val closedSignificantly = prevByTrack != null &&
+                    (prevByTrack.lastDistanceMeters - hazard.distanceMeters) >= 0.70f &&
+                    (now - prevByTrack.timestampMs) >= 1100L
+
+            val trackReady = prevByTrack == null ||
+                    escalated ||
+                    closedSignificantly ||
+                    (now - prevByTrack.timestampMs) >= sameTrackCooldownMs
+
+            val labelReady = prevByLabel == null ||
+                    escalated ||
+                    (now - prevByLabel.timestampMs) >= sameLabelCooldownMs
+
+            if (trackReady && labelReady) {
+                val entry = NavCooldownEntry(now, hazard.distanceMeters, hazard.urgency)
+                recentSpokenTracks[hazard.trackId] = entry
+                recentSpokenLabels[labelKey] = entry
+                true
+            } else {
+                false
+            }
+        }
+
+        if (!shouldSpeak || appMode != AppMode.NAVIGATION || isNavPaused) return
+
+        val labelCap = hazard.label.replaceFirstChar { it.titlecase(Locale.US) }
+        val escapeCue = if (incomingCritical || hazard.distanceMeters <= 1.85f) {
+            result.suggestedEscape?.let { ", $it" }.orEmpty()
+        } else {
+            ""
+        }
+
+        val phrase = when {
+            incomingCritical && hazard.isApproachingFast ->
+                "Watch out! Fast $labelCap ${hazard.zone.spoken}$escapeCue."
+            incomingCritical ->
+                "Stop! $labelCap ${hazard.zone.spoken}$escapeCue."
+            hazard.isApproachingFast ->
+                "Approaching $labelCap ${hazard.zone.spoken}, ${formatMetersSpoken(hazard.distanceMeters)}."
+            else ->
+                "$labelCap ${hazard.zone.spoken}, ${formatMetersSpoken(hazard.distanceMeters)}$escapeCue."
+        }
+
+        speak(phrase, flush = incomingCritical && speakingNow, isCritical = incomingCritical)
+    }
+
+    private fun isCurrentlySpeaking(nowMs: Long): Boolean {
+        val engineSpeaking = try {
+            tts?.isSpeaking == true
+        } catch (_: Exception) {
+            false
+        }
+        if (!isTtsSpeaking.get() && !engineSpeaking) return false
+        if (nowMs - lastTtsStartMs > 2600L && !engineSpeaking) {
+            isTtsSpeaking.set(false)
+            activeSpeechIsCritical = false
+            spatialFeedback.setTtsSpeaking(false)
+            return false
+        }
+        return true
+    }
+
+    private fun formatMetersSpoken(meters: Float): String {
+        return when {
+            meters < 1.0f -> "1 meter"
+            meters < 1.25f -> "1 meter"
+            else -> "${"%.1f".format(meters)} meters"
+        }
+    }
+
+    private fun handleFastOcrResult(page: OcrPageResult) {
+        val topLines = page.lines.take(2)
+        val candidate = topLines.joinToString(" ") { it.text }
+        val key = candidate.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+        val avgConf = topLines.map { it.confidence }.average().toFloat()
+        val confirmed = avgConf >= 0.90f || key == lastPendingFastKey
+        lastPendingFastKey = key
+
+        if (confirmed && key.length >= 3) {
+            val ts = SystemClock.elapsedRealtime()
+            val shouldSpeak = synchronized(recentSpokenSigns) {
+                recentSpokenSigns.entries.removeAll { ts - it.value > 8000L }
+                if (recentSpokenSigns[key] == null) {
+                    recentSpokenSigns[key] = ts
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldSpeak && appMode == AppMode.READER && !isListeningForVoice && !isThinking) {
+                fastOcrText = "OCR: ${candidate.take(18)}"
+                speak(candidate, flush = false)
+            }
+        }
+    }
+
+    // ===================== PHASE 1 FROZEN LOOP B (READER / VLM) =====================
+
     fun prepareHighResCapture(image: ImageProxy) {
         if (!isModelReady || isThinking) {
             image.close()
@@ -332,7 +708,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val dateLookup = isDateLookupQuestion(question)
                 val textReading = isTextReadingQuestion(question)
 
-                // Hard safety abstention gate when OCR sees zero text on a date/batch/price query
                 val hasNoOcrEvidence = capture.sizeTaggedOcrHints.isBlank() && capture.labelZoomOcrHints.isBlank()
                 if (labelLookup && hasNoOcrEvidence) {
                     val msg = "I cannot read any date or price text clearly from this angle. Please hold the item slightly closer or tilt it to reduce glare, and try again."
@@ -341,7 +716,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // Route to LabelZoom for focused stamp/date/price queries (preserve broader frame if product/name also asked)
                 val wantsNameToo = question.lowercase(Locale.US).let {
                     it.contains("name") ||
                             it.contains("brand") ||
@@ -643,11 +1017,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * General date parser supporting standard international & Indian packaging formats:
-     * YYYY-MM-DD, DD/MM/YYYY, MM/YYYY, MM/YY, (DD) MMM YYYY, MMM YY, and glued MMMYYYY (2015-2040).
-     * Separates manufacturing vs. expiry via standard labels and chronological order.
-     */
     private fun analyzeStampDatesAndNumbers(lines: List<OcrLineResult>): StampAnalysis {
         val monthMap = mapOf(
             "JAN" to 1, "JANUARY" to 1,
@@ -731,7 +1100,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val raw = lines[i].text.trim()
             if (raw.any { it.isDigit() }) hasAnyNumber = true
 
-            // Normalize universal digit/letter OCR homoglyphs inside alphabetic month tokens (e.g., 0CT -> OCT)
             val upper = raw.uppercase(Locale.US)
                 .replace(Regex("(?<=[A-Z])0(?=[A-Z])"), "O")
                 .replace(Regex("\\b0(?=CT)"), "O")
@@ -815,7 +1183,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    /** Tags OCR lines by rotation-invariant font height ([BIG]/[MED]/[SMALL]) and filters tiny noise. */
     private fun buildSizeTaggedOcrHints(lines: List<OcrLineResult>): String {
         val filtered = lines.filter { line ->
             val t = line.text.trim()
@@ -895,12 +1262,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return sb.toString()
     }
 
-    /**
-     * General, priority-ordered stamp anchor finder:
-     * 1) Date / MFG / EXP / BATCH / LOT labels (including edit-distance-1 fuzzy match on standard >=5-letter words).
-     * 2) Price / MRP / currency / tax indicators.
-     * 3) Standalone long numeric lot/batch codes (only used when no higher-priority label anchor exists).
-     */
     private fun findLabelAnchorBoxes(lines: List<OcrLineResult>): List<Rect> {
         val dateAndBatchRegex = Regex(
             """(\b(EXP|EXPIRY|EXPIRE|MFG|MFD|PKD|PACKED|BATCH|LOT|DOM)\b|BEST\s*BEF|USE\s*BY|B\.?\s*NO|\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|SEPT|OCT|NOV|DEC)[.\s/-]*(20[1-4]\d|[1-4]\d)\b|(?<!\d)(0?[1-9]|1[0-2])\s*[/.-]\s*(20[1-4]\d|[1-4]\d)(?!\d))""",
@@ -967,7 +1328,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    /** Focuses a 5MP crop on the primary stamp cluster, clustering nearby anchors if multiple labels exist. */
     private fun buildLabelAnchorRoi(imgW: Int, imgH: Int, anchors: List<Rect>): Rect? {
         if (anchors.isEmpty()) return null
 
@@ -1130,7 +1490,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return if (count > 0) sum.toFloat() / count else 0f
     }
 
-    /** Strips generic photo-captioning preambles without injecting domain-specific phrasing. */
     private fun stripCaptionFiller(text: String): String {
         val cleaned = text.trim()
             .replace(
@@ -1202,9 +1561,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return out.toByteArray()
     }
 
-    private fun speak(text: String, flush: Boolean) {
+    private fun stopTtsCleanly() {
+        tts?.stop()
+        isTtsSpeaking.set(false)
+        activeSpeechIsCritical = false
+        spatialFeedback.setTtsSpeaking(false)
+    }
+
+    private fun speak(text: String, flush: Boolean, isCritical: Boolean = false) {
         if (ttsReady && text.isNotBlank()) {
             val mode = if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            isTtsSpeaking.set(true)
+            activeSpeechIsCritical = isCritical
+            spatialFeedback.setTtsSpeaking(true)
+            lastTtsStartMs = SystemClock.elapsedRealtime()
             tts?.speak(text, mode, null, "vision_assist_${SystemClock.elapsedRealtime()}")
         }
     }
@@ -1215,6 +1585,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             latestStreamBitmap?.recycle()
             latestStreamBitmap = null
         }
+        spatialFeedback.release()
+        navEngine.close()
         ocrEngine.close()
         llmManager.close()
         tts?.shutdown()
