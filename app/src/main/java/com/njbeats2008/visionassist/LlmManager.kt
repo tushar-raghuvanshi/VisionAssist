@@ -21,6 +21,11 @@ data class EngineInitResult(
     val gpuDiagnostic: String? = null,
 )
 
+data class LlmStreamChunk(
+    val answerText: String,
+    val thoughtText: String,
+)
+
 class LlmManager {
     private val executor = Executors.newSingleThreadExecutor()
     private val dispatcher = executor.asCoroutineDispatcher()
@@ -30,15 +35,18 @@ class LlmManager {
 
     private fun defaultConversationConfig() = ConversationConfig(
         systemInstruction = Contents.of(
-            "You are a concise visual assistant for a blind user. Answer in one or two short spoken sentences with no markdown. " +
-                    "Always trust the image first and cross-check any OCR hints against it. " +
-                    "For medicines, if the name or expiry date is not clearly readable, say so and ask the user to tilt the strip. " +
-                    "Never treat storage temperatures (C), dosages (mg), or batch codes as expiry dates."
+            "You are a direct spoken visual assistant for a blind user. Speak in plain, natural English with no markdown, bullet points, or filler. " +
+                    "Never start with photo-caption phrases like 'The image shows', 'The image displays', 'The image provided', or 'This image'. " +
+                    "Trust the photo first. OCR lines are tagged by visual size: [BIG] lines usually identify the main brand or title, while [SMALL] lines are secondary details, promotions, or fine print. Never merge promotional text or stray fragments into the main product name. " +
+                    "If a product category is unclear from the photo and text, report only what is clearly visible without guessing. " +
+                    "For expiry dates, manufacturing dates, batch numbers, or prices, cross-check zoomed OCR carefully against the image (accounting for minor OCR character swaps), and if the date or number is not clearly legible, say it is unreadable and suggest tilting the item slightly to reduce glare. " +
+                    "Never treat storage temperatures, dosages, weights, or batch codes as expiry dates. " +
+                    "If internal thinking is enabled, keep your reasoning very brief (2 to 3 short checks) and give a concise 1 to 3 sentence spoken answer."
         ),
         samplerConfig = SamplerConfig(
-            topK = 1,
-            topP = 1.0,
-            temperature = 0.0,
+            topK = 24,
+            topP = 0.85,
+            temperature = 0.25,
         ),
     )
 
@@ -62,7 +70,7 @@ class LlmManager {
                             modelPath = modelPath,
                             backend = textBackend,
                             visionBackend = visionBackend,
-                            maxNumTokens = 1024,
+                            maxNumTokens = 2048,
                             cacheDir = cacheDir,
                         )
                     )
@@ -85,12 +93,13 @@ class LlmManager {
             error("All LiteRT-LM backends failed. First error: $firstGpuError")
         }
 
-    /** Always sends the image to Gemma 4, with filtered OCR passed strictly as an untrusted hint. */
+    /** Places the user's question before size-tagged OCR so vision leads instead of parroting OCR. */
     fun startNewPhotoSessionStream(
         imageBytes: ByteArray,
-        ocrHints: String,
+        ocrSection: String,
         userQuestion: String,
-    ): Flow<String> = flow {
+        enableThinking: Boolean,
+    ): Flow<LlmStreamChunk> = flow {
         val activeEngine = engine ?: error("Model is not initialized yet.")
 
         conversation?.close()
@@ -99,8 +108,8 @@ class LlmManager {
         val newConv = activeEngine.createConversation(defaultConversationConfig())
         conversation = newConv
 
-        val prompt = if (ocrHints.isNotBlank()) {
-            "Noisy OCR hints (verify against the image before using):\n$ocrHints\n\nUser question: $userQuestion"
+        val prompt = if (ocrSection.isNotBlank()) {
+            "User question: $userQuestion\n\n$ocrSection"
         } else {
             "User question: $userQuestion"
         }
@@ -109,19 +118,28 @@ class LlmManager {
             Content.ImageBytes(imageBytes),
             Content.Text(prompt),
         )
+        val extraContext = mapOf<String, Any>("enable_thinking" to enableThinking)
 
-        newConv.sendMessageAsync(multimodalInput).collect { chunk ->
-            val piece = chunk.toString()
-            if (piece.isNotEmpty()) emit(piece)
+        newConv.sendMessageAsync(multimodalInput, extraContext = extraContext).collect { chunk ->
+            val thought = chunk.channels["thought"]?.toString().orEmpty()
+            val answer = chunk.toString()
+            if (answer.isNotEmpty() || thought.isNotEmpty()) {
+                emit(LlmStreamChunk(answerText = answer, thoughtText = thought))
+            }
         }
     }.flowOn(dispatcher)
 
-    /** Streams a follow-up answer on the active photo session. */
-    fun askFollowUpStream(prompt: String): Flow<String> = flow {
+    /** Streams a follow-up answer on the active photo session with optional thinking mode. */
+    fun askFollowUpStream(prompt: String, enableThinking: Boolean): Flow<LlmStreamChunk> = flow {
         val activeConv = conversation ?: error("Capture a scene first before asking a follow-up.")
-        activeConv.sendMessageAsync(prompt).collect { chunk ->
-            val piece = chunk.toString()
-            if (piece.isNotEmpty()) emit(piece)
+        val extraContext = mapOf<String, Any>("enable_thinking" to enableThinking)
+
+        activeConv.sendMessageAsync(prompt, extraContext = extraContext).collect { chunk ->
+            val thought = chunk.channels["thought"]?.toString().orEmpty()
+            val answer = chunk.toString()
+            if (answer.isNotEmpty() || thought.isNotEmpty()) {
+                emit(LlmStreamChunk(answerText = answer, thoughtText = thought))
+            }
         }
     }.flowOn(dispatcher)
 
